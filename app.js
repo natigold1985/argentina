@@ -1,4 +1,5 @@
 "use strict";
+const VERSION = "2";
 const $ = id => document.getElementById(id);
 const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem("arg_" + k)) ?? d; } catch { return d; } },
@@ -156,65 +157,239 @@ async function playPhrase(p, slow) {
 }
 
 /* ---------- Voice in ---------- */
-const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null, session = 0;
+let SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const UA = navigator.userAgent, isAndroid = /Android/i.test(UA);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Android recognizers differ in which code they accept
+const LANGS = { he: ["he-IL", "iw-IL"], es: ["es-AR", "es-US", "es-ES"] };
+const langAt = store.get("langAt", { he: 0, es: 0 });
+let rec = null, session = 0, asking = false, lastErr = store.get("lastErr", "");
 const micOf = l => (l === "he" ? $("micHe") : $("micEs"));
+
+function badBrowser() {
+  if (/; wv\)|FBAN|FBAV|Instagram|WhatsApp/i.test(UA)) return "האפליקציה נפתחה בתוך אפליקציה אחרת, ושם אין זיהוי דיבור.";
+  if (/SamsungBrowser/i.test(UA)) return "זה הדפדפן של Samsung, ושם זיהוי הדיבור לא אמין.";
+  if (/Firefox|FxiOS/i.test(UA)) return "Firefox לא תומך בזיהוי דיבור.";
+  return "";
+}
+const WHY = {
+  "no-api": () => badBrowser() || "לדפדפן הזה אין זיהוי דיבור. צריך Chrome.",
+  "site-denied": () => "המיקרופון חסום לאתר הזה. ב-Chrome: סמל ההגדרות שליד הכתובת, הרשאות, מיקרופון, אישור. באפליקציה המותקנת: לחיצה ארוכה על הסמל, פרטי האפליקציה, הרשאות, מיקרופון.",
+  dismissed: () => "חלון ההרשאה נסגר בלי אישור. נוגעים שוב ובוחרים לאשר מיקרופון.",
+  "system-denied": () => "Android חוסם את המיקרופון ל-Chrome. הגדרות הטלפון, אפליקציות, Chrome, הרשאות, מיקרופון, אישור. לבדוק גם שהמיקרופון לא כבוי בתפריט המהיר.",
+  "not-allowed": () => badBrowser() || "האתר קיבל הרשאה, אבל זיהוי הדיבור של Google חסום. הגדרות הטלפון, אפליקציות, Google, הרשאות, מיקרופון, אישור. לעשות אותו דבר גם ב-Chrome.",
+  "service-not-allowed": () => badBrowser() || "שירות הדיבור של Google כבוי או חסום. לוודא שאפליקציית Google מותקנת, מופעלת ומעודכנת, ושיש לה הרשאת מיקרופון.",
+  "no-mic": () => "לא נמצא מיקרופון. אם מחוברות אוזניות, לנתק אותן ולנסות שוב.",
+  busy: () => "אפליקציה אחרת משתמשת במיקרופון, למשל שיחה או הקלטה. לסגור אותה ולנסות שוב.",
+  "audio-capture": () => "Chrome לא הצליח לקבל קול. לסגור אפליקציות שמשתמשות במיקרופון, לנתק אוזניות Bluetooth ולנסות שוב.",
+  network: () => badBrowser() || "אין חיבור לשירות זיהוי הדיבור. לבדוק אינטרנט, או לכבות VPN אם פועל.",
+  "language-not-supported": () => "זיהוי הדיבור בטלפון לא תומך בשפה הזאת. באפליקציית Google: הגדרות, קול, שפות, ולהוסיף אותה.",
+  "no-start": () => badBrowser() || "זיהוי הדיבור לא נפתח. לעדכן את Chrome ואת אפליקציית Google בחנות, ולהפעיל מחדש.",
+  aborted: () => "זיהוי הדיבור נקטע. לנסות שוב, ולוודא שאין עוזר קולי פתוח.",
+  "no-speech": () => "המיקרופון נפתח, אבל לא זוהה דיבור. לדבר קרוב לטלפון, מיד אחרי הצליל.",
+  insecure: () => "המיקרופון עובד רק בכתובת שמתחילה ב-https.",
+};
+const why = c => (WHY[c] || (() => "זיהוי הדיבור נכשל."))();
+function note(code) { lastErr = code; store.set("lastErr", code); }
+
+/* Microphone permission: asked for directly, so Android shows its own dialog */
+async function permState() {
+  try { return (await navigator.permissions.query({ name: "microphone" })).state; } catch { return "unknown"; }
+}
+async function openMic() {
+  if (!window.isSecureContext) throw "insecure";
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw "no-api";
+  asking = true;
+  try { return await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch (e) {
+    if (e.name === "NotFoundError") throw "no-mic";
+    if (e.name === "NotReadableError" || e.name === "AbortError") throw "busy";
+    if (/system/i.test(e.message)) throw "system-denied";
+    throw /dismiss/i.test(e.message) ? "dismissed" : "site-denied";
+  } finally { asking = false; }
+}
+const closeMic = s => s.getTracks().forEach(t => t.stop());
+
 function stopMic() {
   session++;
-  if (rec) { const r = rec; rec = null; try { r.abort(); } catch {} }
+  if (rec) { const r = rec; rec = null; try { r.abort(); } catch {} r.finish(); }
   $("micHe").classList.remove("on"); $("micEs").classList.remove("on");
   $("live").hidden = true;
 }
-function micTap(l) {
+function live(label, text = "") { $("live").hidden = false; $("liveLabel").textContent = label; $("liveText").textContent = text; }
+
+async function micTap(l) {
   if (micOf(l).classList.contains("on")) {
     // Second tap: finish the sentence and translate what was heard
-    if (rec) { rec.userStop = true; try { rec.stop(); } catch {} } else stopMic();
+    if (!rec) return stopMic();
+    const r = rec;
+    r.out.userStop = true;
+    try { r.stop(); } catch {}
+    setTimeout(r.finish, 2500);
     return;
   }
-  stopMic(); hush(); status("");
-  if (!SR) return status("הדפדפן הזה לא תומך בזיהוי דיבור. צריך לפתוח ב-Chrome, או לכתוב למטה.", true);
-  if (!navigator.onLine) return status("אין אינטרנט, אז המיקרופון לא זמין. המשפטים המוכנים עובדים גם עכשיו.", true);
-  listen(l, session);
-}
-function listen(l, my) {
-  const r = (rec = new SR());
-  r.lang = l === "he" ? "he-IL" : "es-AR";
-  r.interimResults = true;
-  r.continuous = false;
-  let heard = "", failed = "";
+  stopRecording(); stopMic(); hush(); status("");
+  const my = session;
   micOf(l).classList.add("on");
-  $("live").hidden = false;
-  $("liveLabel").textContent = l === "he" ? "מקשיב לך בעברית. נגיעה נוספת מסיימת." : "מקשיב לספרדית. נגיעה נוספת מסיימת.";
-  $("liveText").textContent = "";
+  live("פותח מיקרופון");
   $("liveText").lang = l;
   $("talk").scrollTop = 0;
-  r.onresult = e => {
-    // Not continuous, so there is one utterance; Android repeats it across results
-    heard = e.results[e.results.length - 1][0].transcript.trim() || heard;
-    $("liveText").textContent = heard;
-  };
-  r.onerror = e => { failed = e.error; };
-  r.onend = async () => {
+  const fail = code => { if (my !== session) return; stopMic(); note(code); trouble(code, l); };
+  if (!window.isSecureContext) return fail("insecure");
+  if (!SR) return fail("no-api");
+  if ((await permState()) !== "granted") {
+    try { closeMic(await openMic()); } catch (code) { if (code !== "no-api") return fail(code); }
+    await sleep(350); // Android needs a moment to free the microphone
+  }
+  if (my === session) listen(l, my, fail);
+}
+/* One recognition attempt. Always resolves, also when the phone never answers. */
+function recognize(code, l) {
+  return new Promise(res => {
+    const r = new SR(), out = (r.out = { text: "", error: "", userStop: false }), t0 = Date.now();
+    let done = false, timer;
+    r.finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (rec === r) rec = null;
+      out.ms = Date.now() - t0;
+      res(out);
+    };
+    const giveUp = (ms, err) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (err) out.error = err;
+        try { err ? r.abort() : r.stop(); } catch {}
+        setTimeout(r.finish, err ? 0 : 2000);
+      }, ms);
+    };
+    rec = r;
+    r.lang = code;
+    r.interimResults = true;
+    r.continuous = false;
+    r.maxAlternatives = 1;
+    r.onstart = () => { live(l === "he" ? "מקשיב לך בעברית. נגיעה נוספת מסיימת." : "מקשיב לספרדית. נגיעה נוספת מסיימת."); giveUp(12000); };
+    r.onresult = e => {
+      // One utterance per attempt; Android repeats it and may end with an empty result
+      const t = e.results[e.results.length - 1][0].transcript.trim();
+      if (t) { out.text = t; $("liveText").textContent = t; }
+      giveUp(e.results[e.results.length - 1].isFinal ? 1500 : 5000);
+    };
+    r.onerror = e => { out.error = out.error || e.error || "aborted"; giveUp(1500); };
+    r.onend = r.finish;
+    giveUp(6000, "no-start");
+    try { r.start(); } catch { out.error = "no-start"; r.finish(); }
+  });
+}
+async function listen(l, my, fail) {
+  const codes = LANGS[l];
+  let i = langAt[l] % codes.length, tries = 0, skipped = 0, silent = 0;
+  for (;;) {
+    const o = await recognize(codes[i], l);
     if (my !== session) return;
-    rec = null;
-    const again = S.loop && !r.userStop;
-    if (heard) {
-      $("liveLabel").textContent = "מתרגם";
-      const ok = await run(heard, l, () => my === session);
+    if (o.text) {
+      note(""); tries = silent = 0;
+      if (langAt[l] !== i) { langAt[l] = i; store.set("langAt", langAt); }
+      live("מתרגם", o.text);
+      const ok = await run(o.text, l, () => my === session);
       if (my !== session) return;
-      if (ok && again) return listen(l, my);
-    } else if (failed === "not-allowed" || failed === "service-not-allowed") {
-      status("המיקרופון חסום. נוגעים בסמל שליד הכתובת בדפדפן, הרשאות, ומאשרים מיקרופון.", true);
-    } else if (failed === "network") {
-      status("אין חיבור לזיהוי הדיבור. אפשר לכתוב, או להשתמש במשפטים המוכנים.", true);
-    } else if (failed === "language-not-supported") {
-      status("זיהוי הדיבור לא תומך בשפה הזאת בטלפון. אפשר לכתוב במקום.", true);
-    } else if (!r.userStop) {
-      status("לא שמעתי כלום. נוגעים שוב ומדברים קרוב לטלפון.");
+      if (ok && S.loop && !o.userStop) { live("ממשיך להקשיב"); await sleep(350); if (my !== session) return; continue; }
+      return stopMic();
     }
-    stopMic();
+    if (o.userStop) return stopMic();
+    const err = o.error || "no-speech";
+    if (err === "language-not-supported" && ++skipped < codes.length) { i = (i + 1) % codes.length; await sleep(300); }
+    else if ((["aborted", "network", "audio-capture", "no-start"].includes(err) || (err === "no-speech" && o.ms < 1500)) && tries++ < 1) { live("מנסה שוב"); await sleep(600); }
+    else if (err === "no-speech" && S.loop && ++silent < 4) await sleep(300);
+    else return fail(err);
+    if (my !== session) return;
+  }
+}
+
+/* ---------- When speech recognition fails: say why, then record, dictate or paste ---------- */
+const btn = (textContent, onclick) => el("button", { textContent, onclick });
+function trouble(code, l) {
+  const box = $("status");
+  status(why(code), true);
+  const acts = el("div", { className: "acts" }, btn("לנסות שוב", () => micTap(l)), btn("להקליט", () => startRecording(l)), btn("להכתיב במקלדת", () => dictate(l)), btn("להדביק טקסט", paste));
+  if (isAndroid && (badBrowser() || !SR)) acts.prepend(el("a", { textContent: "לפתוח ב-Chrome", href: "intent://" + location.host + location.pathname + "#Intent;scheme=https;package=com.android.chrome;end" }));
+  box.append(acts, el("div", { className: "code", textContent: "קוד: " + code }));
+  $("talk").scrollTop = 0;
+}
+function dictate(l) {
+  status(l === "he" ? "נוגעים במיקרופון שבמקלדת, מדברים, ואז נוגעים ב״תרגום״." : "מעבירים את המקלדת לספרדית (Español), נוגעים במיקרופון שלה, ואז ב״תרגום״.");
+  $("txt").lang = l;
+  $("txt").focus();
+}
+async function paste() {
+  try { $("txt").value = (await navigator.clipboard.readText()).trim().slice(0, 600); status("אפשר לתקן את הטקסט ואז לגעת ב״תרגום״."); }
+  catch { status("הדפדפן לא מאפשר הדבקה בכפתור. לחיצה ארוכה בשורת הטקסט, ואז הדבקה."); }
+  $("txt").focus();
+}
+let recorder = null, clipUrl = "";
+function stopRecording() { if (recorder && recorder.state !== "inactive") recorder.stop(); recorder = null; }
+async function startRecording(l) {
+  stopMic(); hush(); status("פותח מיקרופון");
+  if (!window.MediaRecorder) return status("הדפדפן הזה לא תומך בהקלטה. אפשר לכתוב למטה.", true);
+  let stream;
+  try { stream = await openMic(); } catch (code) { note(code); return trouble(code, l); }
+  const type = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(t => MediaRecorder.isTypeSupported(t));
+  const r = (recorder = new MediaRecorder(stream, type ? { mimeType: type } : {})), chunks = [];
+  r.ondataavailable = e => e.data.size && chunks.push(e.data);
+  r.onstop = () => {
+    closeMic(stream);
+    clearTimeout(limit);
+    if (clipUrl) URL.revokeObjectURL(clipUrl);
+    clipUrl = URL.createObjectURL(new Blob(chunks, { type: r.mimeType }));
+    const a = el("audio", { src: clipUrl, controls: true });
+    status("ההקלטה מוכנה ונשמרת רק עד שסוגרים. היא לא מתומללת לבד: מקשיבים, כותבים למטה מה נאמר ומתרגמים.");
+    $("status").append(a, el("div", { className: "acts" },
+      btn("לאט", () => { a.playbackRate = 0.65; a.currentTime = 0; a.play(); }), btn("להקליט שוב", () => startRecording(l)), btn("לכתוב", () => dictate(l))));
   };
-  try { r.start(); } catch { stopMic(); status("המיקרופון לא נפתח. נסה שוב.", true); }
+  const limit = setTimeout(stopRecording, 60000);
+  r.start();
+  status("מקליט, עד דקה.");
+  $("status").append(el("div", { className: "acts" }, btn("לעצור הקלטה", stopRecording)));
+}
+
+/* ---------- Microphone self-test ---------- */
+async function micTest() {
+  const box = $("testOut"), lines = [];
+  const add = (ok, t) => { lines.push((ok ? "✓ " : "✗ ") + t); box.textContent = lines.join("\n"); };
+  stopMic(); hush();
+  box.hidden = false; box.textContent = "";
+  $("copyTest").hidden = true;
+  add(!badBrowser(), badBrowser() || "דפדפן מתאים");
+  add(!!SR, SR ? "זיהוי דיבור קיים בדפדפן" : why("no-api"));
+  let mic = false;
+  try {
+    const s = await openMic();
+    mic = true;
+    add(true, "הרשאת מיקרופון ניתנה");
+    lines.push("לומר משהו עכשיו"); box.textContent = lines.join("\n");
+    const ctx = new AudioContext(), an = ctx.createAnalyser(), buf = new Uint8Array(an.fftSize);
+    await ctx.resume();
+    ctx.createMediaStreamSource(s).connect(an);
+    let peak = 0;
+    for (let i = 0; i < 30; i++) { await sleep(100); an.getByteTimeDomainData(buf); for (const v of buf) peak = Math.max(peak, Math.abs(v - 128)); }
+    ctx.close(); closeMic(s);
+    lines.pop();
+    add(peak > 4, peak > 4 ? "המיקרופון קולט קול" : "המיקרופון פתוח אבל שקט. לבדוק שהוא לא כבוי בתפריט המהיר.");
+  } catch (code) { add(false, why(code)); note(String(code)); }
+  if (SR && mic) for (const l of ["he", "es"]) {
+    await sleep(500);
+    lines.push(l === "he" ? "לומר משפט בעברית" : "לומר בספרדית: Hola, buenas tardes"); box.textContent = lines.join("\n");
+    const o = await recognize(LANGS[l][langAt[l]], l);
+    $("live").hidden = true;
+    lines.pop();
+    const name = l === "he" ? "זיהוי עברית" : "זיהוי ספרדית";
+    if (!o.text) note(o.error || "no-speech");
+    add(!!o.text, name + ": " + (o.text || why(o.error || "no-speech") + " [" + (o.error || "no-speech") + "]"));
+  }
+  lines.push("", "גרסה " + VERSION + " | " + (matchMedia("(display-mode: standalone)").matches ? "מותקנת" : "דפדפן") + " | הרשאה: " + (await permState()) + " | שגיאה אחרונה: " + (lastErr || "אין"), UA);
+  box.textContent = lines.join("\n");
+  $("copyTest").hidden = false;
 }
 
 /* ---------- Conversation ---------- */
@@ -259,6 +434,7 @@ function drawTurns() {
     if (l === "es") acts.append(
       el("button", { textContent: "לאט", onclick: () => { stopMic(); speak(t.out, l, 0.6); } }),
       el("button", { textContent: "להראות בגדול", onclick: () => showBig(t.out) }));
+    acts.append(el("button", { textContent: "לתקן", onclick: () => { stopMic(); $("txt").value = t.text; $("txt").focus(); } }));
     acts.append(el("a", { href: googleLink(t.text, t.from), target: "_blank", rel: "noopener noreferrer", textContent: "בדיקה ב-Google" }));
     box.append(el("article", { className: "card" }, el("div", { className: "src", lang: t.from, textContent: t.text }), el("div", { className: "out", lang: l, textContent: t.out }), acts));
   });
@@ -295,7 +471,7 @@ function drawBook() {
 
 /* ---------- Wiring ---------- */
 document.querySelectorAll("nav button").forEach(b => (b.onclick = () => {
-  stopMic(); hush();
+  stopMic(); stopRecording(); hush();
   document.querySelectorAll("nav button").forEach(x => x.setAttribute("aria-selected", String(x === b)));
   for (const t of ["talk", "book", "set"]) $(t).hidden = t !== b.dataset.tab;
   $("foot").hidden = b.dataset.tab !== "talk";
@@ -307,12 +483,15 @@ $("form").onsubmit = e => {
   e.preventDefault();
   const t = $("txt").value.trim();
   if (!t) return;
-  stopMic();
+  stopMic(); stopRecording();
   $("txt").value = ""; $("txt").blur();
   status("מתרגם");
   run(t, /[\u05d0-\u05ea]/.test(t) ? "he" : "es");
 };
 $("q").oninput = drawBook;
+$("micTest").onclick = async () => { $("micTest").disabled = true; try { await micTest(); } finally { $("micTest").disabled = false; } };
+$("copyTest").onclick = async () => { try { await navigator.clipboard.writeText($("testOut").textContent); $("copyTest").textContent = "הועתק"; } catch { $("copyTest").textContent = "לא הועתק. אפשר לצלם מסך."; } };
+$("ver").textContent = "גרסה " + VERSION;
 $("big").onclick = () => ($("big").hidden = true);
 $("clear").onclick = () => { turns = []; store.set("turns", turns); for (const k in cache) delete cache[k]; store.set("cache", cache); drawTurns(); $("clear").textContent = "נמחק"; };
 $("testVoice").onclick = () => speak("Hola, ¿cómo andás? Mucho gusto.", "es");
@@ -320,8 +499,17 @@ for (const [id, k, prop] of [["sYo", "yo", "value"], ["sElla", "ella", "value"],
   $(id)[prop] = S[k];
   $(id).oninput = () => { S[k] = k === "rate" ? +$(id).value : prop === "value" ? $(id).value.trim() : $(id).checked; store.set("settings", S); };
 }
-document.addEventListener("visibilitychange", () => { if (document.hidden) { stopMic(); hush(); } });
+// The permission dialog can hide the page for a moment, so only a real switch away stops the microphone
+document.addEventListener("visibilitychange", () => setTimeout(() => { if (document.hidden && !asking) { stopMic(); stopRecording(); hush(); } }, 1200));
 if (synth) synth.onvoiceschanged = loadVoices;
 loadVoices();
 drawTurns();
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+if ("serviceWorker" in navigator) {
+  const had = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    // Load a new version at once, unless something is in progress
+    if (had && !reloaded && !rec && !asking && !recorder && !$("txt").value) { reloaded = true; location.reload(); }
+  });
+  navigator.serviceWorker.register("sw.js").then(r => r.update()).catch(() => {});
+}
