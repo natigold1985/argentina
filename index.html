@@ -59,6 +59,8 @@ footer{padding:10px 12px calc(12px + env(safe-area-inset-bottom));border-top:1px
 .set input[type=range]{width:45%;accent-color:var(--he)}
 .set small{display:block;color:var(--soft)}
 .wide{width:100%;min-height:48px;border-radius:12px;background:var(--sky);margin-bottom:10px}
+.camBtn{display:flex;align-items:center;justify-content:center;min-height:48px;border-radius:12px;background:var(--sky);margin-top:10px;font-size:16px;font-weight:600;cursor:pointer}
+.photoRow{border-bottom:1px solid var(--line);padding:8px 0}.photoRow:last-of-type{border-bottom:0}
 #big{position:fixed;inset:0;background:var(--es);color:var(--esInk);display:flex;align-items:center;justify-content:center;padding:28px;font-size:clamp(32px,10vw,60px);line-height:1.2;font-weight:750;text-align:center;overflow:auto;z-index:9;width:100%}
 </style>
 </head>
@@ -100,6 +102,7 @@ footer{padding:10px 12px calc(12px + env(safe-area-inset-bottom));border-top:1px
     <button class="mic" id="micHe"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 15a4 4 0 0 0 4-4V6a4 4 0 0 0-8 0v5a4 4 0 0 0 4 4Zm7-4a1 1 0 0 0-2 0 5 5 0 0 1-10 0 1 1 0 0 0-2 0 7 7 0 0 0 6 6.9V21h2v-3.1A7 7 0 0 0 19 11Z"/></svg><b>אני מדבר</b><span>עברית לספרדית</span></button>
     <button class="mic" id="micEs"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 15a4 4 0 0 0 4-4V6a4 4 0 0 0-8 0v5a4 4 0 0 0 4 4Zm7-4a1 1 0 0 0-2 0 5 5 0 0 1-10 0 1 1 0 0 0-2 0 7 7 0 0 0 6 6.9V21h2v-3.1A7 7 0 0 0 19 11Z"/></svg><b dir="ltr">Hablá acá</b><span>ספרדית לעברית</span></button>
   </div>
+  <label class="camBtn" id="camBtn">📷 צלם תפריט או שלט בספרדית<input type="file" id="cam" accept="image/*" capture="environment" hidden></label>
   <form class="type" id="form"><input id="txt" placeholder="או לכתוב, בעברית או בספרדית" aria-label="טקסט לתרגום" maxlength="600" autocomplete="off" dir="auto"><button>תרגום</button></form>
 </footer>
 <button id="big" lang="es" hidden></button>

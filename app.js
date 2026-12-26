@@ -1,5 +1,5 @@
 "use strict";
-const VERSION = "2";
+const VERSION = "3";
 const $ = id => document.getElementById(id);
 const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem("arg_" + k)) ?? d; } catch { return d; } },
@@ -441,6 +441,56 @@ function drawTurns() {
 }
 function showBig(t) { $("big").textContent = t; $("big").hidden = false; $("big").focus(); }
 
+/* ---------- Camera: read Spanish text in a photo (menu, label, sign), then translate each line ---------- */
+const TESS = "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
+let ocr;
+function getOcr() {
+  if (!ocr) ocr = (async () => {
+    if (!window.Tesseract) await new Promise((ok, bad) => document.head.append(el("script", { src: TESS, onload: ok, onerror: () => bad(new Error("ocr")) })));
+    return Tesseract.createWorker("spa");
+  })().catch(e => { ocr = null; throw e; });
+  return ocr;
+}
+async function shrink(file) {
+  // Phone photos are huge, and smaller ones read faster with the same accuracy
+  const img = await createImageBitmap(file), k = Math.min(1, 1600 / Math.max(img.width, img.height));
+  const c = el("canvas", { width: Math.round(img.width * k), height: Math.round(img.height * k) });
+  c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+async function photo(file) {
+  if (!file) return;
+  stopMic(); stopRecording(); hush();
+  status("");
+  live("📷 קורא את התמונה…");
+  let lines;
+  try {
+    const w = await getOcr();
+    const { data } = await w.recognize(await shrink(file));
+    lines = data.lines.map(l => l.text.replace(/\s+/g, " ").trim()).filter(t => /\p{L}{2}/u.test(t)).slice(0, 25);
+  } catch {
+    $("live").hidden = true;
+    status("לא הצלחתי לקרוא את התמונה. צלם יותר קרוב, באור טוב, בלי הבזק.", true);
+    return;
+  }
+  $("live").hidden = true;
+  if (!lines.length) { status("לא זוהה טקסט בתמונה. נסה לצלם את התפריט או השלט מקרוב.", true); return; }
+  const rows = await Promise.all(lines.map(async es => {
+    try { return { es, he: await translate(es, "es") }; } catch { return { es, he: null }; }
+  }));
+  const card = el("article", { className: "card" }, el("div", { className: "src", textContent: "מה שכתוב בתמונה, עם תרגום:" }));
+  for (const r of rows) card.append(el("div", { className: "photoRow" },
+    el("div", { className: "src", lang: "es", textContent: r.es }),
+    r.he ? el("div", { className: "out", textContent: r.he })
+      : el("a", { href: googleLink(r.es, "es"), target: "_blank", rel: "noopener noreferrer", textContent: "לתרגם ב-Google" })));
+  const all = rows.map(r => r.es).join(". "), heb = rows.filter(r => r.he).map(r => r.he).join("\n");
+  card.append(el("div", { className: "acts" },
+    el("button", { textContent: "להשמיע בספרדית", onclick: () => { stopMic(); speak(all, "es", 0.8); } }),
+    el("button", { textContent: "להראות בגדול", onclick: () => showBig(heb) })));
+  $("turns").prepend(card);
+  $("talk").scrollTop = 0;
+}
+
 /* ---------- Phrasebook ---------- */
 let cat = "all";
 function phraseCard(p) {
@@ -493,6 +543,7 @@ $("micTest").onclick = async () => { $("micTest").disabled = true; try { await m
 $("copyTest").onclick = async () => { try { await navigator.clipboard.writeText($("testOut").textContent); $("copyTest").textContent = "הועתק"; } catch { $("copyTest").textContent = "לא הועתק. אפשר לצלם מסך."; } };
 $("ver").textContent = "גרסה " + VERSION;
 $("big").onclick = () => ($("big").hidden = true);
+$("cam").onchange = e => { const f = e.target.files[0]; e.target.value = ""; photo(f); };
 $("clear").onclick = () => { turns = []; store.set("turns", turns); for (const k in cache) delete cache[k]; store.set("cache", cache); drawTurns(); $("clear").textContent = "נמחק"; };
 $("testVoice").onclick = () => speak("Hola, ¿cómo andás? Mucho gusto.", "es");
 for (const [id, k, prop] of [["sYo", "yo", "value"], ["sElla", "ella", "value"], ["sAuto", "auto", "checked"], ["sLoop", "loop", "checked"], ["sRate", "rate", "value"]]) {
